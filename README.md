@@ -1,6 +1,6 @@
 # Thymer Importer Plugin
 
-A powerful import plugin for Thymer that brings your data from CSV, Obsidian, Logseq and Joplin into Thymer with a streamlined, intelligent workflow.
+A powerful import plugin for Thymer that brings your data from CSV, Obsidian, Logseq, Joplin and Bear into Thymer with a streamlined, intelligent workflow.
 
 ## Features
 
@@ -16,6 +16,14 @@ A powerful import plugin for Thymer that brings your data from CSV, Obsidian, Lo
 - **Smart property detection** - analyzes your notes to recommend field types
 - **Folder organization** - preserves folder structure as filterable properties
 - **Wiki-link resolution** - converts `[[Note Name]]` to actual Thymer record references
+
+### 🐻 Bear Import
+- Reads both of Bear's exports: **Bear** (`.bear`) and **Markdown** with attachments
+- **Images and files** are uploaded and placed where they were in the note
+- **Tags** fill a `tags` property and stay live in the text, including `#nested/tags` and `#several words#`
+- **Folders** inside the picked folder become sub-pages
+- **Dates** at the start of titles (`2025-01-26 ...`) fill a `Date` property with a Calendar view, when at least half of the notes have one
+- **Links** `[[Note]]`, `[[Note/Heading]]` and `[[Note|alias]]` become record references
 
 ### 📅 Integrated Journal Import (New!)
 - **Checkbox option** in the markdown import flow
@@ -69,6 +77,19 @@ Alice,30,Active,2024-01-15
 - Markdown content → Formatted notes
 - `[[Wikilinks]]` → Clickable record references
 - Daily notes → Journal entries (if checkbox enabled)
+
+### Import from Bear
+
+1. Export the notes from Bear as **Bear** (`.bear`), or as **Markdown** with attachments included
+2. In Thymer, run **Import Data (CSV or Markdown)** → **Markdown Import**, source **Bear**
+3. Pick **Create New Collection** and the folder with the export → **Import**
+
+Good to know:
+- Importing the same folder again **replaces the text** of the notes imported from it, including edits made in Thymer. Pages you created yourself are not changed. This needs the `source_path` property, which new collections get automatically; without it, a second import adds new pages.
+- Thymer has no highlight, so `==highlights==` become bold. `~~Strikethrough~~` stays as typed.
+- Tags use the characters Thymer allows: `#a_b` becomes `#a-b`.
+- HEIC pictures are attached as files. Pictures inside table cells stay as text.
+- An attachment that could not be imported stays in the note as `📎 file name`, and the summary counts them.
 
 ### Fix Broken Wikilinks
 
@@ -156,7 +177,7 @@ vault/
 
 ## Technical Details
 
-- **Version:** 0.0.7
+- **Version:** 0.0.16
 - **Type:** App Plugin
 - **Dependencies:** None
 - **Size:** ~3,300 lines

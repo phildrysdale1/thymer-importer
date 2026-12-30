@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "scripts": { "test": "node --test --test-force-exit tests/*.test.js" },
+  "devDependencies": { "jsdom": "^27.0.0" }
+}

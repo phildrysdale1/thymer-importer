@@ -1,6 +1,39 @@
 # Changelog — Thymer Importer
 
-Tracks **`plugin.js`** / **`plugin.json`** behavior. Current release: **v0.0.12** (see **`VERSION`** in **`plugin.js`**).
+Tracks **`plugin.js`** / **`plugin.json`** behavior. Current release: **v0.0.16** (see **`VERSION`** in **`plugin.js`**).
+
+---
+
+## v0.0.16 — Bear: underscores
+
+- Underscores inside words (`some_file_name`) and inside italic URLs are kept. Thymer read them as italic and dropped them.
+
+---
+
+## v0.0.15 — Bear: links and attachments
+
+- **Fix broken [[wikilinks]]** also repairs `[[Note|alias]]` and `[[Note/Heading]]`. The alias becomes the reference's display text.
+- `[[A\/B]]` finds a note whose title contains a slash. Bold markers around a title are dropped.
+- Attachments with a no-break space in the name are imported. An image with indented text under it no longer leaves its 📎 marker.
+
+---
+
+## v0.0.14 — Bear: sub-pages and dates
+
+- Folders inside the picked folder become **sub-pages** (**`folderPage`**, **`setSubPageOf`**). Sub-pages are switched on for the collection when needed. Pages are placed only when first created, so moving them in Thymer survives another import.
+- When at least half of the notes start with a date, a new collection gets a **Date** property, shown as `2025-01-26`, and a **Calendar** view.
+
+---
+
+## v0.0.13 — Bear
+
+- New **Bear** source in **Import Markdown**. Reads `.bear` files (zipped TextBundles, unpacked in the browser) and Bear's Markdown export with attachment folders.
+- **`parseNote(content, source, name)`** picks the parser. **`parseBearFile`** holds everything specific to Bear's Markdown.
+- **`insertNoteBody`** inserts a note and its attachments (**`uploadBlob`** + **`createLineItem`** + **`setBlob`**).
+- The final summary reports failed notes and missing attachments, and stays open when there are any.
+- Records are matched by path without extension, so `.md` and `.bear` exports of a note update the same page.
+- Folder selection works in the Thymer desktop app. The app denies **`showDirectoryPicker`** access, which looked like a cancel; **`pickFolder`** now uses the file input there.
+- Tests: `npm install && npm test`. See **`tests/TEST-PLAN.md`**.
 
 ---
 
