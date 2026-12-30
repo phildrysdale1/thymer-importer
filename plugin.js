@@ -1,8 +1,9 @@
-const VERSION = 'v0.0.12';
+const VERSION = 'v0.0.16';
 /**
  * Unified Import Plugin for Thymer
- * Supports CSV, Obsidian Markdown, Joplin (YAML frontmatter), and Logseq imports with UI
+ * Supports CSV, Obsidian Markdown, Joplin (YAML frontmatter), Bear, and Logseq imports with UI
  * 
+ * v0.0.13 - Bear source: title from H1, tags property, images and files, highlights, multi-line table cells, [[note/heading|alias]] links; re-import replaces the note body
  * v0.0.12 - Create New Collection: frontmatter keys tag / tags get property type hashtag (many: true when values are YAML lists)
  * v0.0.11 - Markdown folder picker: use pickFolder() like journal import (showDirectoryPicker without startIn + webkitdirectory fallback for Safari/macOS); scanVaultFiles supports file-list result
  * v0.0.10 - Optional plugin.json custom.markdown_import_hashtag_escape (default true): set false to disable v0.0.9 hashtag-like token escaping
@@ -231,7 +232,8 @@ class Plugin extends AppPlugin {
 
     async pickFolder() {
         try {
-            if (typeof window.showDirectoryPicker === 'function') {
+            // The Thymer desktop app denies file system access, which looks like a cancel here.
+            if (typeof window.showDirectoryPicker === 'function' && !window.thymerDesktopAPI) {
                 try {
                     return await window.showDirectoryPicker({ mode: 'read' });
                 } catch (err) {
@@ -567,7 +569,7 @@ class Plugin extends AppPlugin {
                 for (const record of records) {
                     const name = record.getName();
                     if (name) {
-                        const key = name.toLowerCase();
+                        const key = this.linkKey(name);
                         if (!nameToRecords.has(key)) {
                             nameToRecords.set(key, []);
                         }
@@ -628,8 +630,9 @@ class Plugin extends AppPlugin {
                             // For each unresolved link, find potential matches
                             for (const linkText of unresolvedLinks) {
                                 brokenLinksFound++;
-                                const key = linkText.toLowerCase();
-                                const candidates = nameToRecords.get(key) || [];
+                                const link = this.parseBearLink(linkText);
+                                const exact = nameToRecords.get(this.linkKey(linkText));
+                                const candidates = exact || link.names.map(name => nameToRecords.get(name)).find(Boolean) || [];
                                 
                                 if (candidates.length > 0) {
                                     fixableLinks.push({
@@ -638,6 +641,7 @@ class Plugin extends AppPlugin {
                                         lineItem,
                                         lineIndex: i,
                                         linkText,
+                                        alias: exact ? undefined : link.alias,
                                         candidates
                                     });
                                 }
@@ -697,6 +701,7 @@ class Plugin extends AppPlugin {
                     }
                     fixesByLine.get(link.lineIndex).push({
                         linkText: link.linkText,
+                        alias: link.alias,
                         targetRecord: link.candidates[0].record
                     });
                     fixed++;
@@ -714,6 +719,7 @@ class Plugin extends AppPlugin {
                         }
                         fixesByLine.get(link.lineIndex).push({
                             linkText: link.linkText,
+                            alias: link.alias,
                             targetRecord: choice.record
                         });
                         fixed++;
@@ -878,7 +884,7 @@ class Plugin extends AppPlugin {
                             // Add ref segment
                             newSegments.push({
                                 type: 'ref',
-                                text: fix.targetRecord.guid
+                                text: fix.alias ? { guid: fix.targetRecord.guid, title: fix.alias } : fix.targetRecord.guid
                             });
                             
                             lastIndex = match.index + match[0].length;
@@ -1832,6 +1838,7 @@ class Plugin extends AppPlugin {
                     <option value="obsidian">Obsidian</option>
                     <option value="joplin">Joplin (YAML)</option>
                     <option value="logseq">Logseq</option>
+                    <option value="bear">Bear</option>
                 </select>
             </div>
 
@@ -2026,9 +2033,18 @@ class Plugin extends AppPlugin {
             const scanResults = source === 'logseq' 
                 ? await this.scanLogseqFiles(dirHandle)
                 : await this.scanVaultFiles(dirHandle);
+
+            if (source === 'bear') {
+                await this.addBearArchives(scanResults);
+                // Folders become sub-pages instead of a Folder property. A file list's paths start with the picked folder.
+                scanResults.topFolders = [];
+                for (const file of scanResults.files) {
+                    file.folders = file.path.split('/').slice(dirHandle.kind === 'filelist' ? 1 : 0, -1);
+                }
+            }
             
             if (scanResults.files.length === 0) {
-                this.showStatus(statusDiv, 'No .md files found', 'error');
+                this.showStatus(statusDiv, source === 'bear' ? 'No .bear or .md files found' : 'No .md files found', 'error');
                 importBtn.disabled = false;
                 importBtn.textContent = 'Import';
                 return;
@@ -2069,13 +2085,14 @@ class Plugin extends AppPlugin {
 
             // Import regular files to collection
             let importResult = { imported: 0, updated: 0, errors: 0 };
+            let missingAttachments = 0;
             
             if (regularFiles.length > 0) {
                 this.showStatus(statusDiv, `Analyzing ${regularFiles.length} files...`, 'info');
                 
                 const analysis = source === 'logseq'
                     ? await this.analyzeLogseqProperties(regularFiles)
-                    : await this.analyzeFrontmatter(regularFiles);
+                    : await this.analyzeFrontmatter(regularFiles, source);
 
                 let collection;
 
@@ -2091,7 +2108,9 @@ class Plugin extends AppPlugin {
                         );
                     }
                     
-                    collection = await this.createMarkdownCollection(newName, topFolders, analysis.properties, {});
+                    const dated = source === 'bear'
+                        && regularFiles.filter(f => this.dateFromTitle(f.name)).length * 2 >= regularFiles.length;
+                    collection = await this.createMarkdownCollection(newName, topFolders, analysis.properties, {}, source, dated);
                     
                     if (!collection) {
                         throw new Error('Failed to create collection');
@@ -2105,7 +2124,8 @@ class Plugin extends AppPlugin {
                 }
 
                 this.showStatus(statusDiv, 'Importing files...', 'info');
-                importResult = await this.executeImport(collection, regularFiles, source, statusDiv);
+                importResult = await this.executeImport(collection, regularFiles, source, statusDiv, scanResults.attachments);
+                missingAttachments += importResult.missingAttachments;
 
                 this.showStatus(statusDiv, 'Resolving links...', 'info');
                 await this.resolveWikiLinksWithSegments(collection, source, statusDiv);
@@ -2120,8 +2140,22 @@ class Plugin extends AppPlugin {
                 summary.push(`Collection: ${importResult.imported} imported, ${importResult.updated} updated`);
             }
             
+            const failed = importResult.errors + (scanResults.unreadable || 0);
+            if (failed > 0) {
+                summary.push(`${failed} failed (see console)`);
+            }
+            if (missingAttachments > 0) {
+                summary.push(`${missingAttachments} attachments not imported (marked 📎 in the notes). In Bear, export as Bear (.bear) or with attachments included, then import again`);
+            }
+
             this.showStatus(statusDiv, `Complete! ${summary.join(' | ')}`, 'success');
             
+            if (failed > 0 || missingAttachments > 0) {
+                dialog.querySelector('#md-cancel-btn').textContent = 'Close';
+                importBtn.textContent = 'Import';
+                return;
+            }
+
             setTimeout(() => {
                 document.body.removeChild(overlay);
             }, 2000);
@@ -2282,7 +2316,7 @@ class Plugin extends AppPlugin {
     }
 
 
-    async createMarkdownCollection(collectionName, topFolders, properties, propertyConfig) {
+    async createMarkdownCollection(collectionName, topFolders, properties, propertyConfig, source, dated = false) {
         console.log('[MD Import] Creating collection:', collectionName);
 
         const newCollection = await this.data.createCollection();
@@ -2322,6 +2356,10 @@ class Plugin extends AppPlugin {
             read_only: true,
             active: true
         });
+
+        if (dated) {
+            fields.push({ id: 'date', label: 'Date', type: 'datetime', icon: 'ti-calendar', many: false, read_only: false, active: true });
+        }
 
         for (const prop of properties) {
             const fieldId = this.slugify(prop.key);
@@ -2383,7 +2421,33 @@ class Plugin extends AppPlugin {
             });
         }
 
-        const success = await newCollection.saveConfiguration(config);
+        if (source === 'bear') {
+            // Dated notes newest first, others A to Z
+            config.sidebar_record_sort_field_id = 'title';
+            config.sidebar_record_sort_dir = dated ? 'desc' : 'asc';
+            config.views[0].sort_field_id = dated ? 'date' : 'title';
+            config.views[0].sort_dir = config.sidebar_record_sort_dir;
+        }
+        if (dated) {
+            config.views.push({
+                id: 'calendar',
+                label: 'Calendar',
+                description: '',
+                type: 'calendar',
+                icon: 'ti-calendar',
+                shown: true,
+                read_only: false,
+                sort_field_id: 'date', // the calendar places pages by this field
+                sort_dir: 'asc',
+                group_by_field_id: null,
+                field_ids: [],
+                opts: { date_field_id: 'date' }
+            });
+        }
+
+        const success = dated
+            ? await newCollection.savePlugin(config, this.isoDateCode())
+            : await newCollection.saveConfiguration(config);
         if (success === false) {
             throw new Error('Failed to save collection configuration');
         }
@@ -2404,6 +2468,30 @@ class Plugin extends AppPlugin {
 
         console.log('[MD Import] Collection created with', verifyConfig.fields.length, 'fields');
         return freshCollection;
+    }
+
+    /** Collection code that shows Date as 2025-01-26; Thymer has no setting for the format. */
+    isoDateCode() {
+        return `class Plugin extends CollectionPlugin {
+    onLoad() {
+        this.properties.render('Date', ({ prop }) => {
+            const date = prop.date();
+            if (!date) return null;
+            const node = document.createElement('span');
+            node.textContent = [date.getFullYear(), date.getMonth() + 1, date.getDate()]
+                .map(n => String(n).padStart(2, '0')).join('-');
+            return node;
+        });
+    }
+}`;
+    }
+
+    /** "2025-01-26 Sun. Paris" -> DateTime, or null when the title does not start with a full, real date. */
+    dateFromTitle(title) {
+        const [, year, month, day] = (title.match(/^(\d{4})-(\d{2})-(\d{2})(?!\d)/) || []).map(Number);
+        const date = new Date(year, month - 1, day);
+        if (!day || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+        return DateTime.dateOnly(year, month - 1, day);
     }
 
     getFieldIcon(fieldType) {
@@ -2516,11 +2604,13 @@ class Plugin extends AppPlugin {
             }
         }
 
-        await this.scanDirectory(dirHandle, '', files, null);
+        const attachments = new Map();
+        await this.scanDirectory(dirHandle, '', files, null, attachments);
 
         return { 
             files, 
-            topFolders: Array.from(topFolders).sort() 
+            topFolders: Array.from(topFolders).sort(),
+            attachments
         };
     }
 
@@ -2530,10 +2620,15 @@ class Plugin extends AppPlugin {
     scanVaultFilesFromFileList(fileListResult) {
         const files = [];
         const topFolders = new Set();
+        const attachments = new Map();
         const list = fileListResult.files || [];
 
         for (const file of list) {
-            if (!file || !file.name || !file.name.toLowerCase().endsWith('.md')) {
+            if (!file || !file.name) {
+                continue;
+            }
+            if (!file.name.toLowerCase().endsWith('.md')) {
+                attachments.set((file.webkitRelativePath || file.name).normalize('NFC'), file);
                 continue;
             }
             const relPath = file.webkitRelativePath || file.name;
@@ -2565,7 +2660,8 @@ class Plugin extends AppPlugin {
 
         return {
             files,
-            topFolders: Array.from(topFolders).sort()
+            topFolders: Array.from(topFolders).sort(),
+            attachments
         };
     }
 
@@ -2607,7 +2703,7 @@ class Plugin extends AppPlugin {
         }
     }
 
-    async scanDirectory(dirHandle, path, files, topFolder) {
+    async scanDirectory(dirHandle, path, files, topFolder, attachments) {
         for await (const entry of dirHandle.values()) {
             const fullPath = path ? `${path}/${entry.name}` : entry.name;
 
@@ -2618,7 +2714,7 @@ class Plugin extends AppPlugin {
                     entry.name === '.trash') {
                     continue;
                 }
-                await this.scanDirectory(entry, fullPath, files, topFolder || entry.name);
+                await this.scanDirectory(entry, fullPath, files, topFolder || entry.name, attachments);
 
             } else if (entry.kind === 'file' && entry.name.endsWith('.md')) {
                 files.push({
@@ -2627,11 +2723,13 @@ class Plugin extends AppPlugin {
                     name: entry.name.replace(/\.md$/, ''),
                     topFolder: topFolder || 'Root'
                 });
+            } else if (entry.kind === 'file') {
+                attachments.set(fullPath.normalize('NFC'), entry);
             }
         }
     }
 
-    async analyzeFrontmatter(files) {
+    async analyzeFrontmatter(files, source) {
         const propertyStats = new Map();
         let filesWithFrontmatter = 0;
         const sampleSize = Math.min(files.length, 500);
@@ -2642,7 +2740,7 @@ class Plugin extends AppPlugin {
             try {
                 const fileHandle = await this.getFileFromHandle(file.handle);
                 const content = await fileHandle.text();
-                const { frontmatter } = this.parseMarkdownFile(content);
+                const { frontmatter } = this.parseNote(content, source, file.name);
 
                 if (Object.keys(frontmatter).length > 0) {
                     filesWithFrontmatter++;
@@ -2832,6 +2930,298 @@ class Plugin extends AppPlugin {
         return { frontmatter: {}, markdown: normalized.trim() };
     }
 
+    /** Every source parser returns { frontmatter, markdown }; Logseq adds blockIds, Bear adds title and attachments. */
+    parseNote(content, source, name) {
+        if (source === 'logseq') return this.parseLogseqFile(content);
+        if (source === 'bear') return this.parseBearFile(content, name);
+        return this.parseMarkdownFile(content);
+    }
+
+    /**
+     * Turn an exported Bear note into Markdown that insertFromMarkdown understands.
+     *
+     * - title: the leading H1 (removed from the body), so it survives characters the file name lost
+     * - frontmatter.tags: Bear tags, spelled the way Thymer allows
+     * - attachments: paths relative to the note, in order. Each one is a line of its own in the markdown
+     *   (see attachmentLine), which insertNoteBody swaps for the uploaded file.
+     *
+     * @param {string} name file name without extension; Bear names the note's attachment folder after it
+     */
+    parseBearFile(content, name) {
+        const { frontmatter, markdown } = this.parseMarkdownFile(content);
+        const tags = new Set();
+        const attachments = [];
+        const body = [];
+        let title = null;
+        let fence = null;
+
+        const lines = markdown.split('\n');
+        const h1 = lines[0].match(/^#\s+(.*\S)/);
+        if (h1) {
+            title = h1[1].replace(/\u00a0/g, ' ').replace(/\*\*(.+?)\*\*/g, '$1');
+            lines.shift();
+        }
+
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            const marker = line.match(/^\s*(`{3,}|~{3,})/)?.[1];
+            if (fence || marker) {
+                if (!fence) fence = marker;
+                else if (marker?.startsWith(fence)) fence = null;
+                body.push(line);
+                continue;
+            }
+
+            if (line.startsWith('|')) {
+                const table = [];
+                for (; lines[i]?.startsWith('|'); i++) {
+                    table.push(this.convertBearInline(lines[i], tags).replace(/!(\[[^\]]*\]\(([^)\s]+)\))/g, (_, link, url) => {
+                        if (/^\w+:/.test(url)) return link;
+                        attachments.push(this.decodePath(url));
+                        return this.attachmentLine(attachments.at(-1));
+                    }));
+                }
+                i--;
+                body.push(...this.convertBearTable(table));
+                continue;
+            }
+
+            // Bear pads lists with a lone braille blank, which Thymer would show as a line.
+            body.push(...this.splitBearAttachments(line.replace(/\u2800/g, ''), name, attachments)
+                .map(part => this.convertBearInline(part, tags)));
+        }
+
+        if (tags.size > 0) frontmatter.tags = Array.from(tags);
+        return { title, frontmatter, markdown: body.join('\n').trim(), attachments };
+    }
+
+    /** Bear's own export: each .bear file is a zipped TextBundle with text.md and assets/. */
+    async addBearArchives(scanResults) {
+        const { files, attachments } = scanResults;
+        scanResults.unreadable = 0;
+        for (const [path, handle] of Array.from(attachments)) {
+            if (!path.endsWith('.bear')) continue;
+            try {
+                const entries = await this.openZip(await this.getFileFromHandle(handle));
+                for (const [entryPath, entry] of entries) {
+                    // The bundle folder's name comes out garbled for non-Latin titles; only what follows matters.
+                    const inner = entryPath.slice(entryPath.indexOf('/') + 1);
+                    if (inner !== 'text.md') {
+                        attachments.set(`${path}/${inner}`.normalize('NFC'), entry);
+                        continue;
+                    }
+                    const parts = path.split('/');
+                    files.push({
+                        handle: entry,
+                        path,
+                        name: parts.at(-1).replace(/\.bear$/, ''),
+                        topFolder: parts.length > 1 ? parts[0] : 'Root'
+                    });
+                }
+            } catch (error) {
+                console.error(`[Import] Cannot read ${path}:`, error);
+                scanResults.unreadable++;
+            }
+        }
+    }
+
+    /**
+     * List a zip's files as path -> { getFile }, like directory handles.
+     * Only the index is read here; contents are unpacked when getFile is called.
+     */
+    async openZip(zip) {
+        const read = async (start, end) => new DataView(await zip.slice(start, end).arrayBuffer());
+        const tail = await read(Math.max(0, zip.size - 65557), zip.size);
+        let end = tail.byteLength - 22;
+        while (end >= 0 && tail.getUint32(end, true) !== 0x06054b50) end--;
+        if (end < 0) throw new Error('Not a zip archive');
+
+        const start = tail.getUint32(end + 16, true);
+        const index = await read(start, start + tail.getUint32(end + 12, true));
+        const entries = new Map();
+        for (let at = 0; at < index.byteLength;) {
+            const [method, size, nameLength] = [index.getUint16(at + 10, true), index.getUint32(at + 20, true), index.getUint16(at + 28, true)];
+            const offset = index.getUint32(at + 42, true);
+            const path = new TextDecoder().decode(new Uint8Array(index.buffer, at + 46, nameLength));
+            at += 46 + nameLength + index.getUint16(at + 30, true) + index.getUint16(at + 32, true);
+            if (path.endsWith('/')) continue;
+
+            entries.set(path, {
+                getFile: async () => {
+                    const header = await read(offset, offset + 30);
+                    const data = offset + 30 + header.getUint16(26, true) + header.getUint16(28, true);
+                    const packed = zip.slice(data, data + size);
+                    const content = method === 0 ? packed
+                        : await new Response(packed.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
+                    const name = path.split('/').pop();
+                    return new File([content], name, { type: this.mimeType(name) });
+                }
+            });
+        }
+        return entries;
+    }
+
+    mimeType(name) {
+        const extension = name.split('.').pop().toLowerCase();
+        const types = {
+            jpg: 'image/jpeg', svg: 'image/svg+xml', tif: 'image/tiff', pdf: 'application/pdf',
+            mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', mp4: 'video/mp4', mov: 'video/quicktime'
+        };
+        if (/^(png|jpeg|gif|webp|bmp|tiff|avif|heic|heif)$/.test(extension)) return `image/${extension}`;
+        return types[extension] || 'application/octet-stream';
+    }
+
+    /** Thymer has no inline images: give every attachment its own line, keeping the text around it. */
+    splitBearAttachments(line, name, attachments) {
+        const link = /(!?)\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))*)\)(\s*<!--\s*\{.*?\}\s*-->)?/g;
+        const indent = line.match(/^\s*/)[0];
+        const parts = [];
+        let text = '';
+        let last = 0;
+
+        for (const match of line.matchAll(link)) {
+            const [whole, bang, label, url, metadata = ''] = match;
+            text += line.slice(last, match.index);
+            last = match.index + whole.length;
+
+            const path = this.decodePath(url);
+            const isLocal = url && !/^([a-z][a-z0-9+.-]*:|[#/])/i.test(url);
+            const isBearFile = metadata.includes('"embed"')
+                || path.startsWith('assets/')
+                || path.normalize('NFC').startsWith(`${name.normalize('NFC')}/`);
+
+            if (isLocal && (bang || isBearFile)) {
+                attachments.push(path);
+                parts.push(text, indent + this.attachmentLine(path));
+                text = '';
+            } else {
+                text += bang && url ? `[${label || url}](${url})` : whole.slice(0, whole.length - metadata.length);
+            }
+        }
+        if (parts.length === 0) return [text + line.slice(last)];
+
+        parts.push(text + line.slice(last));
+        // Drop what is left of "- ![](…)": a marker with nothing after it.
+        return parts
+            .filter(part => !/^\s*(?:[-*+>]|#{1,6}|\d+[.)])?\s*(?:\[.\])?\s*$/.test(part))
+            .map((part, i) => i === 0 ? part : indent + part.trim());
+    }
+
+    decodePath(url) {
+        try {
+            return decodeURIComponent(url);
+        } catch (e) {
+            return url; // a literal % in the name
+        }
+    }
+
+    /** What a note shows in place of an attachment until, and unless, the file is uploaded. */
+    attachmentLine(path) {
+        // Thymer turns a no-break space into a plain one, and the line is looked up by its text.
+        return `📎 \`${path.split('/').pop().replace(/`/g, "'").replace(/\u00a0/g, ' ')}\``;
+    }
+
+    convertBearInline(line, tags) {
+        const kept = [];
+        const keep = text => `\uE000${kept.push(text) - 1}\uE000`;
+
+        return line
+            // Thymer would split an italic URL at the underscores inside it.
+            .replace(/(?<!\w)_+(\w+:\/\/[^\s)>\]]+?)_+(?!\w)/g, '$1')
+            .replace(/`[^`]*`|\[\[[^\]]+\]\]|\w+:\/\/[^\s)>\]]+/g, keep)
+            .replace(/<!--\s*\{.*?\}\s*-->/g, '')
+            // Thymer has no highlight; bold keeps the emphasis.
+            .replace(/==(?=\S)(.+?)(?<=\S)==/g, (_, text) => text.includes('**') ? text : `**${text}**`)
+            // #tag, #nested/tag and #several words#
+            .replace(/(?<![^\s(])#(?:([\p{L}\p{N}][^#[\]()<>*`|\uE000]*[^\s#[\]()<>*`|\uE000])#(?![\p{L}\p{N}])|([\p{L}\p{N}][^\s#[\]()<>*`|\uE000]*))/gu,
+                (whole, several, single) => {
+                    const [, word, rest] = (several || single).match(/^(.*[\p{L}\p{N}\p{M}])(.*)$/u);
+                    const tag = this.toThymerTag(word);
+                    if (!tag) return whole;
+                    tags.add(tag);
+                    return `#${tag}${rest}`;
+                })
+            // some_file_name is not italic in Bear.
+            .replace(/(?<=[\p{L}\p{N}])_(?=[\p{L}\p{N}])/gu, '\\_')
+            .replace(/\uE000(\d+)\uE000/g, (_, i) => kept[i]);
+    }
+
+    /** Thymer tags hold letters, digits, dashes and slashes, and cannot be a plain number. */
+    toThymerTag(text) {
+        const tag = text
+            .replace(/[^\p{L}\p{N}\p{M}\p{Pd}/]+/gu, '-')
+            .replace(/[-/]{2,}/g, run => run.includes('/') ? '/' : '-');
+        return /^\p{N}+$/u.test(tag) ? '' : tag;
+    }
+
+    /** Bear breaks lines inside cells with <br>. Thymer reads multi-line cells only from grid tables. */
+    convertBearTable(lines) {
+        if (!lines.some(line => /<br\s*\/?>/i.test(line))) return lines;
+
+        const rows = lines
+            .filter((_, i) => i !== 1) // the |---|---| line
+            .map(line => line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/)
+                .map(cell => cell.split(/<br\s*\/?>/i).map(text => text.trim().replace(/\\\|/g, '|'))));
+        const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+        const width = text => Array.from(graphemes.segment(text)).length;
+        const columns = rows[0].map((_, c) => Math.max(1, ...rows.flatMap(row => (row[c] || []).map(width))));
+        const border = `+${columns.map(w => '-'.repeat(w + 2)).join('+')}+`;
+
+        return [border, ...rows.flatMap(row => {
+            const height = Math.max(...row.map(cell => cell.length));
+            const textLines = Array.from({ length: height }, (_, n) => `|${columns.map((w, c) => {
+                const text = row[c]?.[n] || '';
+                return ` ${text}${' '.repeat(w - width(text))} `;
+            }).join('|')}|`);
+            return [...textLines, border];
+        })];
+    }
+
+    /** Insert a parsed note at the top of the record. `missing` counts attachments left as text. */
+    async insertNoteBody(record, parsed, file, source, attachments) {
+        // In Bear "#aabbcc" is a tag, so the escaping meant for other sources does not apply.
+        const markdown = source === 'bear' ? parsed.markdown : this.prepareMarkdownForThymerImport(parsed.markdown);
+        const known = new Set(parsed.attachments?.length ? (await record.getLineItems()).map(i => i.guid) : []);
+        const success = await record.insertFromMarkdown(markdown, null, null);
+        if (!success || !parsed.attachments?.length) return { success, missing: 0 };
+
+        const noteFolder = file.path.endsWith('.bear')
+            ? `${file.path}/`
+            : file.path.slice(0, file.path.lastIndexOf('/') + 1);
+        const items = (await record.getLineItems()).filter(i => !known.has(i.guid));
+        let missing = 0;
+        for (const path of parsed.attachments) {
+            const handle = attachments.get((noteFolder + path).normalize('NFC'));
+            const at = items.findIndex(i => i.segments.length === 2 && i.segments[1].type === 'code'
+                && `${i.segments[0].text}\`${i.segments[1].text}\`` === this.attachmentLine(path));
+            const [line] = at === -1 ? [] : items.splice(at, 1);
+            try {
+                if (!handle || !line || !await this.replaceWithFile(record, line, handle)) missing++;
+            } catch (error) {
+                console.error(`[Import] Attachment ${path} failed:`, error);
+                missing++;
+            }
+        }
+        return { success, missing };
+    }
+
+    async replaceWithFile(record, line, handle) {
+        const parent = (await record.getLineItems()).find(i => i.guid === line.parent_guid) || null;
+        if (!parent && line.parent_guid !== record.guid) return false; // a table cell holds text only
+
+        const file = await this.getFileFromHandle(handle);
+        const blob = await this.data.uploadBlob(file);
+        if (!blob) return false;
+
+        // Chromium cannot draw HEIC, so keep those as files that can be opened.
+        const isImage = file.type.startsWith('image/') && !/svg|hei[cf]/.test(file.type);
+        const item = await record.createLineItem(parent, line, isImage ? 'image' : 'file', null, null);
+        if (!item || !await item.setBlob(blob)) return false;
+        // A line with indented text under it cannot be deleted.
+        if (!await line.delete()) await line.setSegments([]);
+        return true;
+    }
+
     /**
      * Controlled by plugin.json `custom.markdown_import_hashtag_escape` (default true).
      * Set to false to pass markdown through unchanged for insertFromMarkdown.
@@ -3018,7 +3408,8 @@ class Plugin extends AppPlugin {
     // IMPORT EXECUTION (Markdown)
     // =========================================================================
 
-    async executeImport(collection, files, source = 'obsidian', statusDiv = null) {
+    async executeImport(collection, files, source = 'obsidian', statusDiv = null, attachments = new Map()) {
+        let missingAttachments = 0;
         let imported = 0;
         let updated = 0;
         let errors = 0;
@@ -3041,6 +3432,14 @@ class Plugin extends AppPlugin {
             }
         }
 
+        if (files.some(file => file.folders?.length) && !collection.hasSubPages()) {
+            await collection.enableSubPages(true);
+            await new Promise(resolve => setTimeout(resolve, 500));
+            const guid = collection.getGuid();
+            collection = (await this.data.getAllCollections()).find(c => c.getGuid() === guid);
+        }
+        const hasDate = collection.getConfiguration().fields?.some(f => f.id === 'date' && f.type === 'datetime');
+
         if (statusDiv) {
             this.showStatus(statusDiv, 'Phase 1: Creating records with content...', 'info');
         } else {
@@ -3061,14 +3460,14 @@ class Plugin extends AppPlugin {
 
                 const fileHandle = await this.getFileFromHandle(file.handle);
                 const content = await fileHandle.text();
-                const parsed = source === 'logseq'
-                    ? this.parseLogseqFile(content)
-                    : this.parseMarkdownFile(content);
+                const parsed = this.parseNote(content, source, file.name);
 
-                const recordTitle = parsed.frontmatter.title || parsed.frontmatter.Title || file.name;
+                const recordTitle = parsed.title || parsed.frontmatter.title || parsed.frontmatter.Title || file.name;
                 const dedupKey = this.makeDedupKey(file.path, recordTitle);
                 const fallbackKey = this.makeDedupKey('', recordTitle);
-                const existing = existingByKey.get(dedupKey) || existingByKey.get(fallbackKey);
+                // Bear titles repeat, and updating a Bear note replaces its body, so only the same file may match.
+                const existing = existingByKey.get(dedupKey)
+                    || (source === 'bear' ? undefined : existingByKey.get(fallbackKey));
 
                 if (existing) {
                     this.setFieldValue(existing, 'source_path', file.path);
@@ -3090,9 +3489,13 @@ class Plugin extends AppPlugin {
                             const textProp = existing.prop('text');
                             if (textProp) textProp.set('');
                             
-                            // Use native insertFromMarkdown
-                            const md = this.prepareMarkdownForThymerImport(parsed.markdown);
-                            const success = await existing.insertFromMarkdown(md, null, null);
+                            const oldItems = source === 'bear' ? await existing.getLineItems() : [];
+                            const { success, missing } = await this.insertNoteBody(existing, parsed, file, source, attachments);
+                            missingAttachments += missing;
+                            if (success) {
+                                // Children before parents: Thymer refuses to delete a line that has children.
+                                for (const item of oldItems.reverse()) await item.delete();
+                            }
                             if (!success) {
                                 console.error(`[Import] insertFromMarkdown returned false for ${existing.getName()}`);
                             }
@@ -3105,23 +3508,14 @@ class Plugin extends AppPlugin {
                     existingByKey.set(dedupKey, existing);
                     existingByKey.set(fallbackKey, existing);
                 } else {
-                    const recordGuid = collection.createRecord(recordTitle);
-                    if (!recordGuid) throw new Error('Failed to create record');
+                    const folderPage = await this.folderPage(collection, file, existingByKey);
+                    const record = await this.createPage(collection, recordTitle);
 
-                    let record = null;
-                    for (let attempt = 0; attempt < 5; attempt++) {
-                        await new Promise(resolve => setTimeout(resolve, 100 + (attempt * 50)));
-                        const records = await collection.getAllRecords();
-                        record = records.find(r => r.guid === recordGuid);
-                        if (record) break;
+                    if (folderPage && !record.setSubPageOf(folderPage.guid)) {
+                        throw new Error(`Cannot place the page under ${folderPage.getName()}`);
                     }
-                    
-                    if (!record) {
-                        console.error(`[Import] Failed to find record after creation: ${recordTitle} (${recordGuid})`);
-                        throw new Error('Record not found after 5 attempts');
-                    }
-
-                    await new Promise(resolve => setTimeout(resolve, 300));
+                    const date = source === 'bear' && hasDate && this.dateFromTitle(recordTitle);
+                    if (date) record.prop('date').set(date.value());
 
                     this.setFieldValue(record, 'source_path', file.path);
                     this.setFieldValue(record, 'folder', file.topFolder);
@@ -3137,9 +3531,8 @@ class Plugin extends AppPlugin {
 
                     if (parsed.markdown) {
                         try {
-                            // Use native insertFromMarkdown
-                            const md = this.prepareMarkdownForThymerImport(parsed.markdown);
-                            const success = await record.insertFromMarkdown(md, null, null);
+                            const { success, missing } = await this.insertNoteBody(record, parsed, file, source, attachments);
+                            missingAttachments += missing;
                             if (!success) {
                                 console.error(`[Import] insertFromMarkdown returned false for ${file.name}`);
                             }
@@ -3174,7 +3567,42 @@ class Plugin extends AppPlugin {
             this.showToast(`Done! Imported: ${imported} | Updated: ${updated} | Errors: ${errors}`, 10000);
         }
         
-        return { imported, updated, errors };
+        return { imported, updated, errors, missingAttachments };
+    }
+
+    async createPage(collection, title) {
+        const guid = collection.createRecord(title);
+        if (!guid) throw new Error('Failed to create record');
+
+        for (let attempt = 0; attempt < 5; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 100 + (attempt * 50)));
+            const record = (await collection.getAllRecords()).find(r => r.guid === guid);
+            if (record) {
+                await new Promise(resolve => setTimeout(resolve, 300));
+                return record;
+            }
+        }
+        console.error(`[Import] Failed to find record after creation: ${title} (${guid})`);
+        throw new Error('Record not found after 5 attempts');
+    }
+
+    /** The page for the folder a note is in, created with its parents on first use. Null at the top level. */
+    async folderPage(collection, file, existingByKey) {
+        const depth = file.folders?.length || 0;
+        let parent = null;
+        for (let i = 0; i < depth; i++) {
+            const path = file.path.split('/').slice(0, i - depth).join('/'); // up to and including folder i
+            const key = this.makeDedupKey(path, file.folders[i]);
+            let page = existingByKey.get(key);
+            if (!page) {
+                page = await this.createPage(collection, file.folders[i]);
+                this.setFieldValue(page, 'source_path', path);
+                if (parent) page.setSubPageOf(parent.guid);
+                existingByKey.set(key, page);
+            }
+            parent = page;
+        }
+        return parent;
     }
 
     async resolveWikiLinksWithSegments(collection, source = 'obsidian', statusDiv = null) {
@@ -3185,7 +3613,7 @@ class Plugin extends AppPlugin {
         for (const record of records) {
             const name = record.getName();
             if (name) {
-                nameToRecord.set(name.toLowerCase(), record);
+                nameToRecord.set(this.linkKey(name), record);
             }
         }
         
@@ -3249,11 +3677,17 @@ class Plugin extends AppPlugin {
                                     const blockId = match[3] ? match[3].trim() : null;
 
                                     let targetRecord = null;
+                                    let alias = null;
                                     if (blockId) {
                                         targetRecord = blockIdToRecord.get(blockId.toLowerCase()) || null;
                                     }
                                     if (!targetRecord && pageName) {
-                                        targetRecord = nameToRecord.get(pageName.toLowerCase()) || null;
+                                        targetRecord = nameToRecord.get(this.linkKey(pageName)) || null;
+                                    }
+                                    if (!targetRecord && pageName && source === 'bear') {
+                                        const link = this.parseBearLink(pageName);
+                                        targetRecord = link.names.map(name => nameToRecord.get(name)).find(Boolean) || null;
+                                        alias = link.alias;
                                     }
                                     
                                     if (match.index > lastIndex) {
@@ -3267,7 +3701,7 @@ class Plugin extends AppPlugin {
                                     if (targetRecord) {
                                         newSegments.push({
                                             type: 'ref',
-                                            text: targetRecord.guid
+                                            text: alias ? { guid: targetRecord.guid, title: alias } : targetRecord.guid
                                         });
                                         linksResolved++;
                                     } else {
@@ -3311,8 +3745,20 @@ class Plugin extends AppPlugin {
         this.showToast(`Found ${linksFound} wiki/block links, resolved ${linksResolved}`, 5000);
     }
 
+    /** [[Note]], [[Note/Heading]], [[Note|alias]]. Bear writes a slash that belongs to the title as "\/". */
+    parseBearLink(text) {
+        const [target, alias] = text.split('|');
+        const names = [target, target.replace(/(?<!\\)\/[^/]*$/, '')];
+        return { names: names.map(name => this.linkKey(name.replace(/\\\//g, '/'))), alias: alias?.trim() };
+    }
+
+    linkKey(name) {
+        return name.normalize('NFC').trim().toLowerCase();
+    }
+
     makeDedupKey(path, title) {
-        const safePath = (path || '').trim().toLowerCase();
+        // The same note may arrive as .md or .bear
+        const safePath = (path || '').normalize('NFC').trim().toLowerCase().replace(/\.(md|bear)$/, '');
         const safeTitle = (title || '').trim().toLowerCase();
         return `${safePath}||${safeTitle}`;
     }
